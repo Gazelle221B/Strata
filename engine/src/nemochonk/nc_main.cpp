@@ -148,6 +148,8 @@ void print_usage() {
         "  --lookup N             N-gram / suffix lookup min match (0 = off, 3 = recommended)\n"
         "  --lookup-max-t N       Max suffix lookup draft tokens 1..5 (default: 5)\n"
         "  --dump-taps DIR        Dump FP32 layer taps & top-32 logits for parity verification\n"
+        "  --cvec FILE            NCV1 control vector, projected out after every residual write (.gguf/safetensors)\n"
+        "  --cvec-scale F         Multiplier for the per-direction strengths (default: 1.0)\n"
         "  --bench                Run official pp/tg benchmark sweep\n"
         "  --pp CSV               Prefill lengths for --bench (default: 512,2048)\n"
         "  --tg N                 Decode tokens for --bench (default: 128)\n"
@@ -812,6 +814,8 @@ int main(int argc, char** argv) {
         else if (a == "--lookup") opts.lookup_min_match = std::atoi(nx().c_str());
         else if (a == "--lookup-max-t") opts.lookup_max_t = std::atoi(nx().c_str());
         else if (a == "--dump-taps") opts.dump_taps_dir = nx();
+        else if (a == "--cvec") opts.cvec_file = nx();
+        else if (a == "--cvec-scale") opts.cvec_scale = std::strtof(std::string(nx()).c_str(), nullptr);
         else if (a == "--pp") pp_csv = nx();
         else if (a == "--tg") bench_tg = std::atoi(nx().c_str());
         else if (a == "--repeats") bench_repeats = std::atoi(nx().c_str());

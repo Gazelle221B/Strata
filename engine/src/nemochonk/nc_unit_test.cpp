@@ -33,6 +33,47 @@ static inline float bf16_to_f32(uint16_t h) {
     return x;
 }
 
+static bool test_cvec_project() {
+    constexpr int T = 2, R = 3, H = 3072, K = 3;
+    std::mt19937 rng(7);
+    std::uniform_real_distribution<float> d(-1.0f, 1.0f);
+    std::vector<float> x((size_t)T * R * H), basis((size_t)K * H), scales = {0.7f, 0.5f, 1.0f};
+    for (auto& v : x) v = d(rng);
+    for (auto& v : basis) v = d(rng) / std::sqrt((float)H);
+    std::vector<float> want = x;
+    for (int row = 0; row < T * R; ++row) {
+        float* w = want.data() + (size_t)row * H;
+        float proj[K] = {};
+        for (int k = 0; k < K; ++k) {
+            double dot = 0.0;
+            for (int h = 0; h < H; ++h) dot += (double)w[h] * basis[(size_t)k * H + h];
+            proj[k] = (float)dot * scales[k];
+        }
+        for (int k = 0; k < K; ++k)
+            for (int h = 0; h < H; ++h) w[h] -= proj[k] * basis[(size_t)k * H + h];
+    }
+    float *dx = nullptr, *db = nullptr, *ds = nullptr;
+    cudaMalloc(&dx, x.size() * sizeof(float));
+    cudaMalloc(&db, basis.size() * sizeof(float));
+    cudaMalloc(&ds, scales.size() * sizeof(float));
+    cudaMemcpy(dx, x.data(), x.size() * sizeof(float), cudaMemcpyHostToDevice);
+    cudaMemcpy(db, basis.data(), basis.size() * sizeof(float), cudaMemcpyHostToDevice);
+    cudaMemcpy(ds, scales.data(), scales.size() * sizeof(float), cudaMemcpyHostToDevice);
+    nc_cvec_project(dx, db, ds, K, T, H, R, 0);
+    cudaDeviceSynchronize();
+    std::vector<float> got(x.size());
+    cudaMemcpy(got.data(), dx, got.size() * sizeof(float), cudaMemcpyDeviceToHost);
+    cudaFree(dx); cudaFree(db); cudaFree(ds);
+    float worst = 0.0f, moved = 0.0f;
+    for (size_t i = 0; i < got.size(); ++i) {
+        worst = std::max(worst, std::fabs(got[i] - want[i]));
+        moved = std::max(moved, std::fabs(got[i] - x[i]));
+    }
+    const bool ok = worst < 1e-4f && moved > 1e-4f;
+    std::printf("cvec projection: max |gpu - cpu| = %g, max change = %g -> %s\n", worst, moved, ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 static bool test_mxfp4_cpu_gpu_parity() {
     std::mt19937 rng(12345);
     const int L = 768, I = 4096;
@@ -3020,6 +3061,7 @@ int main() {
     bool ok = true;
     ok &= test_auto_cpu_threads();
     ok &= test_f32_to_bf16_cpu();
+    ok &= test_cvec_project();
     ok &= test_mxfp4_cpu_gpu_parity();
     ok &= test_grouped_gpu_vs_cpu_mxfp4();
     ok &= test_gdp_recurrence_parity();

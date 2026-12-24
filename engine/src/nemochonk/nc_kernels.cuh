@@ -45,6 +45,10 @@ void nc_wide_read_rmsnorm(const float* streams, const float* d_read_param,
                           int T, int H, int R, float eps, cudaStream_t stream,
                           bool prebaked = false, uint8_t* out_act_q8 = nullptr);
 
+constexpr int NC_CVEC_MAX_RANK = 16;
+void nc_cvec_project(float* streams, const float* basis, const float* scales,
+                     int rank, int T, int H, int R, cudaStream_t stream);
+
 void nc_wide_write(float* streams, const __nv_bfloat16* update,
                    const __nv_bfloat16* extra_update,
                    const float* d_write_param, const float* d_ret_param,
