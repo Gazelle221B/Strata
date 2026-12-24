@@ -203,6 +203,13 @@ struct MoeLayerWeights {
 };
 
 struct BlockWeights {
+    // Device-local NCV1 row: rank scales followed by rank basis vectors.
+    const float* d_cvec = nullptr;
+    int cvec_rank = 0;
+    void project_streams(float* x, int n, int H, int R, cudaStream_t stream) const {
+        if (cvec_rank) nc_cvec_project(x, d_cvec + cvec_rank, d_cvec, cvec_rank, n, H, R, stream);
+    }
+
     int gpu_slot = 0;
     BlockSpec spec;
 
@@ -3191,6 +3198,39 @@ NcHostLink nc_probe_host_link(int dev) {
     return r;
 }
 
+// NCV1: magic, int32 blocks, dim, max rank; per block int32 rank, rank strengths, rank*dim basis.
+static bool nc_read_cvec(const NcEngineOpts& opts, int want_dim, int num_blocks,
+                         std::vector<std::vector<float>>& rows, std::string& err) {
+    if (opts.cvec_file.empty()) return true;
+    std::ifstream f(opts.cvec_file, std::ios::binary);
+    if (!f) { err = "cannot open cvec file: " + opts.cvec_file; return false; }
+    char magic[4] = {};
+    int32_t nb = 0, dim = 0, mr = 0;
+    f.read(magic, 4);
+    f.read(reinterpret_cast<char*>(&nb), 4);
+    f.read(reinterpret_cast<char*>(&dim), 4);
+    f.read(reinterpret_cast<char*>(&mr), 4);
+    if (!f || std::memcmp(magic, "NCV1", 4)) { err = "bad cvec header"; return false; }
+    if (dim != want_dim || dim <= 0) { err = "cvec dim mismatch"; return false; }
+    if (nb < 1 || nb > num_blocks || mr < 1 || mr > NC_CVEC_MAX_RANK) { err = "bad cvec block count or rank"; return false; }
+    rows.resize(nb);
+    int active = 0;
+    for (int b = 0; b < nb; ++b) {
+        int32_t rank = -1;
+        f.read(reinterpret_cast<char*>(&rank), 4);
+        if (!f || rank < 0 || rank > mr) { err = "bad cvec block rank"; return false; }
+        if (!rank) continue;
+        auto& row = rows[b];
+        row.resize((size_t)rank * ((size_t)dim + 1));
+        f.read(reinterpret_cast<char*>(row.data()), row.size() * sizeof(float));
+        if (!f) { err = "truncated cvec file"; return false; }
+        for (int k = 0; k < rank; ++k) row[k] *= opts.cvec_scale;
+        if (opts.cvec_scale == 0) row.clear(); else ++active;
+    }
+    std::fprintf(stderr, "[nc] cvec: %d/%d active blocks, max rank %d, scale %.3f\n", active, nb, mr, opts.cvec_scale);
+    return true;
+}
+
 bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
     unload();
     opts_ = opts;
@@ -3593,6 +3633,8 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
     }
 
     impl_->blocks.resize((size_t)n_blocks);
+    std::vector<std::vector<float>> cvec_rows;
+    if (!nc_read_cvec(opts, cfg_.dim, n_blocks, cvec_rows, err)) return false;
     impl_->gdp_states.resize((size_t)cfg_.num_gdp_layers);
     impl_->dsa_caches.resize((size_t)cfg_.num_dsa_layers);
     size_t total_ram_bytes = 0;
@@ -3608,6 +3650,14 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         auto& bw = impl_->blocks[(size_t)b];
         bw.gpu_slot = gi;
         bw.spec = spec;
+        if (b < (int)cvec_rows.size() && !cvec_rows[b].empty()) {
+            const auto& row = cvec_rows[b];
+            auto* data = g.dev_alloc<float>(row.size(), err);
+            if (!data) return false;
+            NC_CUDA_CHECK(cudaMemcpy(data, row.data(), row.size() * sizeof(float), cudaMemcpyHostToDevice));
+            bw.d_cvec = data;
+            bw.cvec_rank = int(row.size() / (H + 1));
+        }
         if (impl_->is_gguf) {
             std::string bpref = "blk." + std::to_string(b);
             if (!impl_->gguf_upload_bf16(g, bpref + ".attn_norm.weight", H, bw.attn_norm, err)) return false;
@@ -4636,6 +4686,7 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
                     nc_wide_write(g.d_streams, g.d_mixer_out, nullptr,
                                   bw.attn_conn.d_write_logit, bw.attn_conn.d_ret_logit,
                                   cfg_.wide_max_forget, chunk, H, R, g.stream, pb);
+                    bw.project_streams(g.d_streams, chunk, H, R, g.stream);
 
                     if (spec.ffn == FfnKind::DENSE) {
                         uint8_t* ffn_q8 = (dec_q8 && nc_qtype_is_kquant(bw.dense.w1.qtype)) ? g.d_act_q8 : nullptr;
@@ -4649,6 +4700,7 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
                         nc_wide_write(g.d_streams, g.d_ffn_out, nullptr,
                                       bw.ffn_conn.d_write_logit, bw.ffn_conn.d_ret_logit,
                                       cfg_.wide_max_forget, chunk, H, R, g.stream, pb);
+                        bw.project_streams(g.d_streams, chunk, H, R, g.stream);
                     } else if (spec.ffn == FfnKind::MOE) {
                         uint8_t* ffn_q8 = (dec_q8 && nc_qtype_is_kquant(bw.moe.shared_w1.qtype)) ? g.d_act_q8 : nullptr;
                         nc_wide_read_rmsnorm(g.d_streams, bw.ffn_conn.d_read_logit,
@@ -4676,6 +4728,7 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
                     nc_wide_write(g.d_streams, g.d_routed_out, g.d_shared_out,
                                   bw.ffn_conn.d_write_logit, bw.ffn_conn.d_ret_logit,
                                   cfg_.wide_max_forget, chunk, H, R, g.stream, pb);
+                    bw.project_streams(g.d_streams, chunk, H, R, g.stream);
                 }
 
                 if (do_dump && done == 0 && (b <= 5 || b == cfg_.num_blocks() - 1)) {

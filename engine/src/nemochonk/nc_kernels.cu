@@ -469,6 +469,39 @@ void nc_wide_write(float* streams, const __nv_bfloat16* update,
     }
 }
 
+// NCV1 control-vector projection x <- x - sum_k s_k (x.b_k) b_k, one block per (token, stream) row.
+// Ported from alesha-pro/Strata (mistral5-nano-sm86). All directions see the unmodified row.
+__global__ void k_cvec_project(float* __restrict__ streams, const float* __restrict__ basis,
+                               const float* __restrict__ scales, int rank, int H) {
+    float* x = streams + (int64_t)blockIdx.x * H;
+    __shared__ float sums[8], proj[NC_CVEC_MAX_RANK];
+    for (int k = 0; k < rank; ++k) {
+        float a = 0.0f;
+        for (int h = threadIdx.x; h < H; h += blockDim.x) a = fmaf(x[h], basis[(int64_t)k * H + h], a);
+        a = warp_reduce_sum(a);
+        __syncthreads();
+        if ((threadIdx.x & 31) == 0) sums[threadIdx.x >> 5] = a;
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            float dot = 0.0f;
+            for (int w = 0; w < 8; ++w) dot += sums[w];
+            proj[k] = dot * scales[k];
+        }
+        __syncthreads();
+    }
+    for (int h = threadIdx.x; h < H; h += blockDim.x) {
+        float v = x[h];
+        for (int k = 0; k < rank; ++k) v = fmaf(-proj[k], basis[(int64_t)k * H + h], v);
+        x[h] = v;
+    }
+}
+
+void nc_cvec_project(float* streams, const float* basis, const float* scales,
+                     int rank, int T, int H, int R, cudaStream_t stream) {
+    if (rank <= 0 || rank > NC_CVEC_MAX_RANK || T <= 0 || R <= 0) return;
+    k_cvec_project<<<T * R, 256, 0, stream>>>(streams, basis, scales, rank, H);
+}
+
 // ============================================================================
 // 2. RMSNorm, LayerNorm, ClampedReLU2, Elementwise & Fused Projection Splitters
 // ============================================================================
